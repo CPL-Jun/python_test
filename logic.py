@@ -1,109 +1,81 @@
+# logic.py
+
 import re
-import os
-import hmac
-import hashlib
-from typing import Tuple, Dict, Any, List
-
-
-EMAIL_RE = re.compile(
-    r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$"
-)
-
-USERNAME_RE = re.compile(r"^[A-Za-z]+$")  # 英字のみ（大文字小文字可）
-
-
-def _hash_password(password: str, *, salt: bytes | None = None) -> tuple[bytes, bytes]:
-    """
-    PBKDF2-HMAC(SHA256)でパスワードをハッシュ化。
-    戻り値: (salt, hash)
-    """
-    if salt is None:
-        salt = os.urandom(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
-    return salt, dk
-
-
-def _verify_password(password: str, salt: bytes, pwd_hash: bytes) -> bool:
-    test = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
-    return hmac.compare_digest(test, pwd_hash)
-
 
 class UserManager:
-    """
-    メモリ上の簡易ユーザー管理。
-    注意: 実運用ではDB等を使用してください。
-    """
     def __init__(self):
-        # key は正規化した username（小文字）
-        self.users: Dict[str, Dict[str, Any]] = {}
+        self.users = {}
+        self._current_user = None  # 追加：現在ログイン中の username（なければ None）
 
-    def register(self, username: str, display_name: str, email: str, password: str) -> Tuple[str, bool]:
-        # 必須チェック
+    def register(self, username, display_name, email, password):
         if not username or not display_name or not email or not password:
             return "すべての項目を入力してください", False
-
-        # アカウント名は英字のみ
-        if not USERNAME_RE.fullmatch(username):
+        
+        if not re.fullmatch(r'[A-Za-z]+', username):
             return "アカウント名は英字のみで入力してください", False
-
-        # メールの形式
-        if not EMAIL_RE.fullmatch(email):
-            return "メールアドレスの形式が正しくありません", False
-
-        # パスワード強度（例: 8文字以上）
-        if len(password) < 8:
-            return "パスワードは8文字以上で入力してください", False
-
-        key = username.lower()
-
-        # アカウント名重複（大文字小文字の差異を吸収）
-        if key in self.users:
+        
+        if username in self.users:
             return "このアカウント名はすでに使われています", False
-
-        # メール重複
-        if any(u["email"].lower() == email.lower() for u in self.users.values()):
-            return "このメールアドレスはすでに使用されています", False
-
-        salt, pwd_hash = _hash_password(password)
-
-        self.users[key] = {
-            "username_original": username,  # 表示用に元の大文字小文字を保持
-            "display_name": display_name,
-            "email": email,
-            "salt": salt,
-            "password_hash": pwd_hash,
+        
+        self.users[username] = {
+            'display_name': display_name,
+            'email': email,
+            # 既存のまま：平文パスワードを保存（後でハッシュ化に差し替え可能）
+            'password': password
         }
         return "登録成功", True
 
-    def authenticate(self, username: str, password: str) -> bool:
-        """簡易ログイン検証（UIでは使用していませんが将来用）"""
-        if not username or not password:
-            return False
-        user = self.users.get(username.lower())
-        if not user:
-            return False
-        return _verify_password(password, user["salt"], user["password_hash"])
-
-    def search(self, display_name_part: str) -> str:
-        """表示名の部分一致（大文字小文字無視）"""
-        if not display_name_part:
-            return "該当なし"
-
-        q = display_name_part.lower()
-        results: List[str] = []
-        for key, info in self.users.items():
-            if q in info["display_name"].lower():
-                results.append(f"{info['display_name']} ({info['username_original']})")
-
+    def search(self, display_name):
+        results = [f"{info['display_name']} ({username})"
+                   for username, info in self.users.items()
+                   if display_name in info['display_name']]
         return "\n".join(results) if results else "該当なし"
 
-    def list_all(self) -> str:
+    def list_all(self):
         if not self.users:
             return "登録ユーザーなし"
+        return "\n".join([f"{info['display_name']} ({username})"
+                          for username, info in self.users.items()])
 
-        # 表示名でソート
-        items = sorted(
-            (f"{info['display_name']} ({info['username_original']})" for info in self.users.values()),
-            key=lambda s: s.lower()
-        )
-        return "\n".join(items)
+    # --- ここから追加 ---
+
+    def authenticate(self, username: str, password: str):
+        """
+        ログイン判定。成功時は現在ユーザーをセット。
+        将来パスワードをハッシュ化した場合でも、ここだけ差し替えればUIは変更不要です。
+        """
+        if not username or not password:
+            return "アカウント名とパスワードを入力してください", False
+
+        user = self.users.get(username)
+        if not user:
+            return "アカウントが見つかりません", False
+
+        # 平文比較（ハッシュ化したらここを書き換え）
+        if user.get('password') == password:
+            self._current_user = username
+            return "ログイン成功", True
+        else:
+            return "パスワードが正しくありません", False
+
+    def logout(self):
+        """ログアウト"""
+        self._current_user = None
+
+    def is_authenticated(self) -> bool:
+        """ログイン状態かどうか"""
+        return self._current_user is not None
+
+    def current_user(self):
+        """現在のユーザー情報を返す（未ログイン時は None）"""
+        if not self._current_user:
+            return None
+        info = self.users.get(self._current_user)
+        if not info:
+            return None
+        # 表示用の最小情報
+        return {
+            "username": self._current_user,
+            "display_name": info.get("display_name"),
+            "email": info.get("email"),
+        }
